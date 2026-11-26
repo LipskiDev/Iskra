@@ -55,7 +55,12 @@ def main():
 
         output_directory = args.output_directory.resolve()
         output_directory.mkdir(parents=True, exist_ok=True)
-        flags = ["-Zi", "-Qembed_debug", "-Od"] if args.configuration == "Debug" else ["-O3"]
+        if args.configuration == "Debug":
+            flags = ["-Zi", "-Qembed_debug", "-Od"]
+        elif args.configuration == "Profile":
+            flags = ["-Zi", "-Qembed_debug", "-O3"]
+        else:
+            flags = ["-O3"]
 
         # Publish outputs only once every requested stage compiled successfully.
         with tempfile.TemporaryDirectory(prefix="shader-", dir=output_directory) as temporary:
