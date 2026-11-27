@@ -35,4 +35,17 @@ struct ModelComponent {
   uint32_t visibilityMask = 0xFFFFFFFF;
   bool castsShadows = true;
 };
+
+enum class LightType : uint32_t { Point, Directional, Spot };
+
+struct LightComponent {
+  LightType type = LightType::Point;
+  glm::vec3 color{1.0f, 1.0f, 1.0f};
+  float intensity = 1.0f;
+  float range = 10.0f;
+
+  float innerConeAngle = glm::radians(15.0f);
+  float outerConeAngle = glm::radians(30.0f);
+};
+
 }  // namespace Iskra
