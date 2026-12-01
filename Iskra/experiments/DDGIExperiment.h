@@ -158,7 +158,11 @@ class DDGIExperiment : public Experiment {
     glm::vec3 probeGridSize;
     float gridSizePadding = 0.0f;
     glm::vec4 lightColor;
+    glm::vec4 pointPositionRange[8]{};
+    glm::vec4 pointEmission[8]{};
   };
+
+  void PopulatePointLights(DDGIConstants &constants);
 
   struct DDGIUpdateConstants {
     uint32_t irradiance;  // 0 = irradiance, 1 = visibility

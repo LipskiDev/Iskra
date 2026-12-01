@@ -10,6 +10,7 @@ RWTexture2D<float4> visibilityTexture : register(u2);
 #include "DDGIGather.hlsli"
 
 RaytracingAccelerationStructure scene : register(t0);
+#include "DDGIPointLights.hlsli"
 StructuredBuffer<float3> spherePositions : register(t1);
 
 StructuredBuffer<float3> sceneVertexPositions : register(t2);
@@ -21,23 +22,7 @@ StructuredBuffer<int> instanceMaterialIndices : register(t6);
 
 SamplerState BasicSampler : register(s0);
 
-struct Material
-{
-  float4 baseColorFactor;
-  float metallicFactor;
-  float roughnessFactor;
-  int baseColorTextureIndex;
-  int metallicRoughnessTextureIndex;
-  int normalTextureIndex;
-  int occlusionTextureIndex;
-  int emissiveTextureIndex;
-  float padding;
-};
-
-cbuffer MaterialBuffer : register(b1)
-{
-  Material materials[1024];
-}
+#include "DDGIMaterial.hlsli"
 
 Texture2D<float4> textures[] : register(t0, space2);
 
@@ -131,6 +116,7 @@ void CSMain(
     }
 
     // Shadowing gates sunlight only. Even shadowed hits can bounce indirect light.
+    directIrradiance += PointLightIrradiance(hitPosition, normal);
     float3 indirectIrradiance = ComputeIndirectLighting(hitPosition, normal, -rayDirection);
     int materialIndex = instanceMaterialIndices[query.CommittedInstanceID()];
     irradiance = ComputeShading(materialIndex, hitUV, directIrradiance, indirectIrradiance);

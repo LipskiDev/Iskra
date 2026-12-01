@@ -79,8 +79,8 @@ void DDGIExperiment::OnInit(nvrhi::IDevice *device,
     throw std::runtime_error("Failed to create material sampler");
   }
 
-  InitializeDDGI(DDGIVolumeDesc{"DDGI Volume", glm::vec3(0.0f, 5.0f, 0.0f),
-                                glm::vec3(10.0f, 8.0f, 10.0f), true,
+  InitializeDDGI(DDGIVolumeDesc{"DDGI Volume", glm::vec3(16.0f, -2.0f, 3.8f),
+                                glm::vec3(24.0f, 16.0f, 20.0f), true,
                                 glm::vec3(8, 8, 8), 0.97f, 1e27f, 128, 6},
                  framebufferInfo);
 
@@ -89,17 +89,51 @@ void DDGIExperiment::OnInit(nvrhi::IDevice *device,
 }
 
 void DDGIExperiment::LoadScene() {
-  const ModelHandle model =
-      m_AssetRegistry.LoadModel("assets/models/sponza/Sponza.gltf");
+  Entity sibenikModel = m_World.CreateEntity("Sibenik");
+  TransformComponent &sibenikTransform =
+      sibenikModel.AddComponent<TransformComponent>();
+
+  // Preserve the authoritative world placement used by the RTPT scene.
+  sibenikTransform.localTransform = sibenikTransform.worldTransform;
+  sibenikTransform.dirty = false;
+  sibenikModel.AddComponent<ModelComponent>(ModelComponent{
+      .model = m_AssetRegistry.LoadModel("assets/models/sibenik/sibenik.obj")});
+
+  Entity pointLight = m_World.CreateEntity("Point Light");
+  pointLight.AddComponent<LightComponent>(LightComponent{
+      .type = LightType::Point,
+      .color = {1.0f, 1.0f, 1.0f},
+      .intensity = 25.0f,
+      .range = 90.0f,
+  });
+
+  pointLight.AddComponent<TransformComponent>(TransformComponent{
+      .translation = glm::vec3(32.0f, -8.0f, 3.8f),
+      .rotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f),
+      .scale = glm::vec3(1.0f),
+      .localTransform =
+          glm::translate(glm::mat4(1.0f), glm::vec3(32.0f, -8.0f, 3.8f)),
+      .worldTransform =
+          glm::translate(glm::mat4(1.0f), glm::vec3(32.0f, -8.0f, 3.8f)),
+      .dirty = false,
+  });
+
+  Entity lucyModel = m_World.CreateEntity("Lucy");
+  TransformComponent &lucyTransform =
+      lucyModel.AddComponent<TransformComponent>();
+  lucyTransform.worldTransform =
+      glm::translate(glm::mat4(1.0f), glm::vec3(16.0f, -10.0f, 3.8f)) *
+      glm::rotate(glm::mat4(1.0f), glm::radians(-90.0f),
+                  glm::vec3(0.0f, 1.0f, 0.0f)) *
+      glm::scale(glm::mat4(1.0f), glm::vec3(0.005f));
+
+  lucyTransform.localTransform = lucyTransform.worldTransform;
+  lucyTransform.dirty = false;
+
+  lucyModel.AddComponent<ModelComponent>(ModelComponent{
+      .model = m_AssetRegistry.LoadModel("assets/models/lucy.ply")});
 
   m_AssetRegistry.UpdateResourcesIfDirty();
-
-  Entity sponza = m_World.CreateEntity("Sponza");
-  TransformComponent &transform = sponza.AddComponent<TransformComponent>();
-  transform.localTransform = glm::mat4(1.0f);
-  transform.worldTransform = glm::mat4(1.0f);
-  transform.dirty = false;
-  sponza.AddComponent<ModelComponent>(ModelComponent{.model = model});
 
   ExtractRenderInstances();
 
@@ -220,7 +254,7 @@ void DDGIExperiment::CreateBindings() {
       nvrhi::BindingLayoutItem::VolatileConstantBuffer(0),
       nvrhi::BindingLayoutItem::VolatileConstantBuffer(1),
       nvrhi::BindingLayoutItem::VolatileConstantBuffer(2),
-      nvrhi::BindingLayoutItem::ConstantBuffer(3),
+      nvrhi::BindingLayoutItem::StructuredBuffer_SRV(7),
       nvrhi::BindingLayoutItem::Sampler(0),
       nvrhi::BindingLayoutItem::RayTracingAccelStruct(0),
   };
@@ -237,8 +271,8 @@ void DDGIExperiment::CreateBindings() {
       {nvrhi::BindingSetItem::ConstantBuffer(1, m_DDGIResources.ddgiConstants)},
       {nvrhi::BindingSetItem::ConstantBuffer(2,
                                              m_DDGIResources.debugConstants)},
-      {nvrhi::BindingSetItem::ConstantBuffer(
-          3, m_AssetRegistry.GetMaterialBuffer())},
+      {nvrhi::BindingSetItem::StructuredBuffer_SRV(
+          7, m_AssetRegistry.GetMaterialBuffer())},
       {nvrhi::BindingSetItem::Sampler(0, m_MaterialSampler)},
       {nvrhi::BindingSetItem::RayTracingAccelStruct(
           0, m_RayTracingScene.GetTLAS())}};
@@ -338,9 +372,23 @@ void DDGIExperiment::CreatePipeline(const nvrhi::FramebufferInfo &outputInfo) {
   }
 }
 
+void DDGIExperiment::PopulatePointLights(DDGIConstants &constants) {
+  uint32_t count = 0;
+  const World &world = m_World;
+  world.Query<TransformComponent, LightComponent>().Each(
+      [&](Entity, const TransformComponent &transform, const LightComponent &light) {
+        if (light.type != LightType::Point || count >= 8) return;
+        constants.pointPositionRange[count] = glm::vec4(
+            glm::vec3(transform.worldTransform[3]), light.range);
+        constants.pointEmission[count] = glm::vec4(light.color * light.intensity, 0.0f);
+        ++count;
+      });
+}
+
 void DDGIExperiment::RenderGeometry(const FrameContext &frame) {
   DDGIConstants ddgiConstants{};
   ddgiConstants.lightColor = glm::vec4(m_LightColor, 1.0f);
+  PopulatePointLights(ddgiConstants);
   ddgiConstants.probeGridOrigin =
       m_DDGIResources.desc.center - m_DDGIResources.desc.halfSize;
   ddgiConstants.probeGridSpacing =
@@ -389,6 +437,7 @@ void DDGIExperiment::RenderGeometry(const FrameContext &frame) {
 void DDGIExperiment::RenderProbeVisualization(const FrameContext &frame) {
   DDGIConstants ddgiConstants{};
   ddgiConstants.lightColor = glm::vec4(m_LightColor, 1.0f);
+  PopulatePointLights(ddgiConstants);
   ddgiConstants.irradianceQuadSize =
       m_DDGIResources.desc.probeIrradianceResolution;
   ddgiConstants.probeGridOrigin =
@@ -426,6 +475,7 @@ void DDGIExperiment::RenderProbeVisualization(const FrameContext &frame) {
 void DDGIExperiment::UpdateProbeIrradiances(const FrameContext &frame) {
   DDGIConstants ddgiConstants{};
   ddgiConstants.lightColor = glm::vec4(m_LightColor, 1.0f);
+  PopulatePointLights(ddgiConstants);
 
   // random angle over [0, 2*pi] in radians
   float randomAngle = static_cast<float>(rand()) /
@@ -728,7 +778,7 @@ void DDGIExperiment::InitializeDDGIBindings(DDGIVolumeDesc desc) {
       nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5),
       nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6),
       nvrhi::BindingLayoutItem::Sampler(0),
-      nvrhi::BindingLayoutItem::ConstantBuffer(1),
+      nvrhi::BindingLayoutItem::StructuredBuffer_SRV(7),
       nvrhi::BindingLayoutItem::VolatileConstantBuffer(0),
       nvrhi::BindingLayoutItem::Texture_UAV(0),
       nvrhi::BindingLayoutItem::Texture_UAV(1),
@@ -784,8 +834,8 @@ void DDGIExperiment::InitializeDDGIBindings(DDGIVolumeDesc desc) {
         {nvrhi::BindingSetItem::StructuredBuffer_SRV(
             6, m_DDGIResources.instanceMaterialIndices)},
         {nvrhi::BindingSetItem::Sampler(0, m_MaterialSampler)},
-        {nvrhi::BindingSetItem::ConstantBuffer(
-            1, m_AssetRegistry.GetMaterialBuffer())},
+        {nvrhi::BindingSetItem::StructuredBuffer_SRV(
+            7, m_AssetRegistry.GetMaterialBuffer())},
         {nvrhi::BindingSetItem::ConstantBuffer(0,
                                                m_DDGIResources.ddgiConstants)},
         {nvrhi::BindingSetItem::Texture_UAV(

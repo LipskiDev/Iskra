@@ -16,6 +16,8 @@ cbuffer DDGIConstants : register(DDGI_CONSTANTS_REGISTER)
   float3 probeGridSpacing;
   float3 probeGridSize;
   float4 lightColor;
+  float4 pointPositionRange[8];
+  float4 pointEmission[8];
 }
 
 

@@ -41,24 +41,10 @@ cbuffer DebugConstants : register(b2)
   int debugMode;
 };  
 
-struct Material
-{
-  float4 baseColorFactor;
-  float metallicFactor;
-  float roughnessFactor;
-  uint baseColorTextureIndex;
-  uint metallicRoughnessTextureIndex;
-  uint normalTextureIndex;
-  uint occlusionTextureIndex;
-  uint emissiveTextureIndex;
-};
-
-cbuffer MaterialBuffer : register(b3)
-{
-  Material materials[1024];
-}
+#include "DDGIMaterial.hlsli"
 
 RaytracingAccelerationStructure scene : register(t0);
+#include "DDGIPointLights.hlsli"
 
 RWTexture2D<float4> irradianceTexture : register(u0);
 RWTexture2D<float4> visibilityTexture : register(u1);
@@ -107,18 +93,19 @@ float4 PSMain(VertexOutput input) : SV_Target
 {
   Material mat = materials[materialIndex];
   float3 geometricNormal = normalize(input.worldNormal);
-  float3 T = normalize(input.tangent - geometricNormal * dot(input.tangent, geometricNormal));
-  float handedness = dot(cross(geometricNormal, T), input.bitangent) < 0.0f ? -1.0f : 1.0f;
-  float3 B = normalize(cross(geometricNormal, T)) * handedness;
+  float3 N = geometricNormal;
+  // Texture zero is white albedo, not a normal map. PLY meshes may lack tangents.
+  float3 tangent = input.tangent - geometricNormal * dot(input.tangent, geometricNormal);
+  if (mat.normalTextureIndex > 0 && dot(tangent, tangent) > 1e-10f
+      && dot(input.bitangent, input.bitangent) > 1e-10f)
+  {
+    float3 T = normalize(tangent);
+    float handedness = dot(cross(geometricNormal, T), input.bitangent) < 0.0f ? -1.0f : 1.0f;
+    float3 B = cross(geometricNormal, T) * handedness;
+    float3 tangentNormal = textures[mat.normalTextureIndex].Sample(BasicSampler, input.uv).rgb * 2.0f - 1.0f;
+    N = normalize(tangentNormal.x * T + tangentNormal.y * B + tangentNormal.z * geometricNormal);
+  }
 
-  float3 tangentNormal = textures[mat.normalTextureIndex].Sample(BasicSampler, input.uv).rgb;
-  tangentNormal = tangentNormal * 2.0f - 1.0f;
-
-  float3 N = normalize(
-    tangentNormal.x * T +
-    tangentNormal.y * B +
-    tangentNormal.z * geometricNormal);
-    
   float3 L = normalize(surfaceToLight);
 
   float NdotL = saturate(dot(N, L));
@@ -130,7 +117,7 @@ float4 PSMain(VertexOutput input) : SV_Target
   }
   
 
-  float4 base = textures[mat.baseColorTextureIndex].Sample(BasicSampler, input.uv);
+  float4 base = mat.baseColorFactor * textures[max(mat.baseColorTextureIndex, 0)].Sample(BasicSampler, input.uv);
   float alpha = base.a;
   float3 albedo = base.rgb;
   if (alpha < 0.5f)
@@ -140,7 +127,7 @@ float4 PSMain(VertexOutput input) : SV_Target
 
   float3 lightIrradiance = 3.0f * lightColor.rgb;
 
-  float3 directLight = (albedo / 3.141592f) * lightIrradiance * NdotL * visibility;
+  float3 directLight = (albedo / 3.141592f) * (lightIrradiance * NdotL * visibility + PointLightIrradiance(input.worldPosition, N));
   float3 indirectLight = (albedo / PI) * ComputeIndirectLighting(input.worldPosition, N, cameraPosition - input.worldPosition);
   
   if (debugMode & 1)

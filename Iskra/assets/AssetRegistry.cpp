@@ -322,6 +322,33 @@ Material AssetRegistry::ConvertMaterial(
   if (material.Get(AI_MATKEY_ROUGHNESS_FACTOR, factor) == AI_SUCCESS) {
     mat.roughnessFactor = factor;
   }
+  aiColor3D emissiveFactor;
+  if (material.Get(AI_MATKEY_COLOR_EMISSIVE, emissiveFactor) == AI_SUCCESS) {
+    mat.emissiveFactor = {emissiveFactor.r, emissiveFactor.g, emissiveFactor.b};
+  }
+  
+
+  // glTF defaults when properties are absent.
+  ai_real thicknessFactor = 0.0f;
+  ai_real attenuationDistance = std::numeric_limits<ai_real>::infinity();
+  aiColor3D attenuationColor(1.0f, 1.0f, 1.0f);
+
+  material.Get(AI_MATKEY_VOLUME_THICKNESS_FACTOR, thicknessFactor);
+  material.Get(AI_MATKEY_VOLUME_ATTENUATION_DISTANCE, attenuationDistance);
+  material.Get(AI_MATKEY_VOLUME_ATTENUATION_COLOR, attenuationColor);
+
+  // Optional thickness texture.
+  aiString thicknessTexture;
+  bool hasThicknessTexture =
+      material.GetTexture(AI_MATKEY_VOLUME_THICKNESS_TEXTURE,
+                          &thicknessTexture) == AI_SUCCESS;
+
+  if (hasThicknessTexture) {
+    mat.volumeThickness = 1.0f;  // Use texture to define thickness.
+  } else {
+    mat.volumeThickness = static_cast<float>(thicknessFactor);
+  }
+
   const auto textureIndex = [&](aiTextureType type,
                                 aiTextureType fallback) -> int32_t {
     aiString reference;
@@ -342,6 +369,9 @@ Material AssetRegistry::ConvertMaterial(
   mat.metallicRoughnessTextureIndex =
       textureIndex(aiTextureType_GLTF_METALLIC_ROUGHNESS,
                    aiTextureType_GLTF_METALLIC_ROUGHNESS);
+  mat.volumeThicknessTextureIndex =
+      hasThicknessTexture ? ResolveTexture(thicknessTexture, scene, modelPath)
+                          : 0;
 
   return mat;
 }
@@ -410,7 +440,6 @@ void AssetRegistry::UploadMaterials() {
       .byteSize = static_cast<uint32_t>(materials_.size() * sizeof(Material)),
       .structStride = sizeof(Material),
       .debugName = "Material Buffer",
-      .isConstantBuffer = true,
       .initialState = nvrhi::ResourceStates::ShaderResource,
       .keepInitialState = true,
   });
