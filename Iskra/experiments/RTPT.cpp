@@ -45,6 +45,15 @@ Iskra::RTPT::PathTracingMaterialGpu ConvertToPathTracingMaterial(
       .roughness = material.roughnessFactor,
       .transmission = material.transmissionFactor,
       .ior = material.indexOfRefraction,
+      .volumeThickness = material.volumeThickness,
+      .attenuationDistance = material.attenuationDistance,
+      .attenuationColor = material.attenuationColor,
+      .baseColorTextureIndex = (uint32_t)material.baseColorTextureIndex,
+      .metallicRoughnessTextureIndex =
+          (uint32_t)material.metallicRoughnessTextureIndex,
+      .normalTextureIndex = (uint32_t)material.normalTextureIndex,
+      .volumeThicknessTextureIndex =
+          (uint32_t)material.volumeThicknessTextureIndex,
   };
 }
 
@@ -60,6 +69,14 @@ void RTPTExperiment::OnInit(nvrhi::IDevice *device,
 
   m_AssetRegistry.Initialize(m_Device);
 
+  nvrhi::SamplerDesc samplerDesc;
+  samplerDesc.setAllFilters(true);
+  samplerDesc.setAllAddressModes(nvrhi::SamplerAddressMode::Wrap);
+  m_MaterialSampler = device->createSampler(samplerDesc);
+  if (!m_MaterialSampler) {
+    throw std::runtime_error("Failed to create material sampler");
+  }
+
   m_UniformBuffer = device->createBuffer(
       nvrhi::BufferDesc()
           .setByteSize(sizeof(UniformBuffer))
@@ -73,6 +90,19 @@ void RTPTExperiment::OnInit(nvrhi::IDevice *device,
     throw std::runtime_error("Failed to create uniform buffer");
   }
 
+  m_MediumBuffer = device->createBuffer(
+      nvrhi::BufferDesc()
+          .setByteSize(sizeof(HomogeneousMedium))
+          .setStructStride(sizeof(HomogeneousMedium))
+          .setInitialState(nvrhi::ResourceStates::ShaderResource)
+          .setKeepInitialState(true)
+          .setDebugName("Medium Buffer")
+          .setIsConstantBuffer(true));
+
+  if (!m_MediumBuffer) {
+    throw std::runtime_error("Failed to create medium buffer");
+  }
+
   const auto shaderBytes = ReadBinary(ISKRA_SHADER_DIR "/rtpt.lib.dxil");
 
   auto library =
@@ -83,15 +113,21 @@ void RTPTExperiment::OnInit(nvrhi::IDevice *device,
 
   auto rayGen = library->getShader("RayGen", nvrhi::ShaderType::RayGeneration);
   auto miss = library->getShader("Miss", nvrhi::ShaderType::Miss);
+  auto shadowMiss = library->getShader("ShadowMiss", nvrhi::ShaderType::Miss);
   auto intersection =
       library->getShader("SphereIntersection", nvrhi::ShaderType::Intersection);
+  auto cuboidIntersection =
+      library->getShader("CuboidIntersection", nvrhi::ShaderType::Intersection);
   auto closestHitSphere =
       library->getShader("SphereClosestHit", nvrhi::ShaderType::ClosestHit);
   auto closestHitTriangle =
       library->getShader("TriangleClosestHit", nvrhi::ShaderType::ClosestHit);
+  auto closestHitCuboid =
+      library->getShader("CuboidClosestHit", nvrhi::ShaderType::ClosestHit);
 
-  if (!rayGen || !miss || !intersection || !closestHitSphere ||
-      !closestHitTriangle) {
+  if (!rayGen || !miss || !intersection || !cuboidIntersection ||
+      !closestHitSphere || !closestHitTriangle || !closestHitCuboid ||
+      !shadowMiss) {
     throw std::runtime_error("Failed to get shaders from library");
   }
 
@@ -104,9 +140,12 @@ void RTPTExperiment::OnInit(nvrhi::IDevice *device,
       nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3),
       nvrhi::BindingLayoutItem::StructuredBuffer_SRV(4),
       nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5),
+      nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6),
       nvrhi::BindingLayoutItem::Texture_UAV(0),
       nvrhi::BindingLayoutItem::Texture_UAV(1),
-      nvrhi::BindingLayoutItem::ConstantBuffer(0)};
+      nvrhi::BindingLayoutItem::Sampler(0),
+      nvrhi::BindingLayoutItem::ConstantBuffer(0),
+      nvrhi::BindingLayoutItem::ConstantBuffer(1)};
   m_RayTracingBindingLayout = device->createBindingLayout(bindingLayoutDesc);
   if (!m_RayTracingBindingLayout) {
     throw std::runtime_error("Failed to create ray tracing binding layout");
@@ -120,6 +159,9 @@ void RTPTExperiment::OnInit(nvrhi::IDevice *device,
           rayGen));
   desc.addShader(
       nvrhi::rt::PipelineShaderDesc().setExportName("Miss").setShader(miss));
+  desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                     .setExportName("ShadowMiss")
+                     .setShader(shadowMiss));
 
   desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
                        .setExportName("TriangleHitGroup")
@@ -129,10 +171,18 @@ void RTPTExperiment::OnInit(nvrhi::IDevice *device,
                        .setClosestHitShader(closestHitSphere)
                        .setIntersectionShader(intersection)
                        .setIsProceduralPrimitive(true));
+  desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                       .setExportName("CuboidHitGroup")
+                       .setClosestHitShader(closestHitCuboid)
+                       .setIntersectionShader(cuboidIntersection)
+                       .setIsProceduralPrimitive(true));
 
-  desc.maxPayloadSize = 4 * 3 * sizeof(float) + 3 * sizeof(uint32_t);
+  desc.addBindingLayout(m_AssetRegistry.GetBindlessTextureBindingLayout());
+
+  // HitPayload: 6 floats and 4 uints; ShadowRayPayload is smaller.
+  desc.maxPayloadSize = 6 * sizeof(float) + 4 * sizeof(uint32_t);
   desc.maxAttributeSize = 3 * sizeof(float);
-  desc.maxRecursionDepth = 1;
+  desc.maxRecursionDepth = 2;
 
   m_Pipeline = device->createRayTracingPipeline(desc);
   if (!m_Pipeline) {
@@ -145,8 +195,10 @@ void RTPTExperiment::OnInit(nvrhi::IDevice *device,
   }
   m_ShaderTable->setRayGenerationShader("RayGen");
   m_ShaderTable->addMissShader("Miss");
+  m_ShaderTable->addMissShader("ShadowMiss");
   m_ShaderTable->addHitGroup("TriangleHitGroup");
   m_ShaderTable->addHitGroup("SphereHitGroup");
+  m_ShaderTable->addHitGroup("CuboidHitGroup");
 
   CreateSceneEntities();
   ExtractScene();
@@ -191,9 +243,12 @@ void RTPTExperiment::CreateOutput(uint32_t width, uint32_t height,
       nvrhi::BindingSetItem::StructuredBuffer_SRV(3, m_IndicesBuffer),
       nvrhi::BindingSetItem::StructuredBuffer_SRV(4, m_MaterialsBuffer),
       nvrhi::BindingSetItem::StructuredBuffer_SRV(5, m_TriangleInstancesBuffer),
+      nvrhi::BindingSetItem::StructuredBuffer_SRV(6, m_LightSourcesBuffer),
       nvrhi::BindingSetItem::Texture_UAV(0, output),
       nvrhi::BindingSetItem::Texture_UAV(1, m_AccumulationTexture),
-      nvrhi::BindingSetItem::ConstantBuffer(0, m_UniformBuffer)};
+      nvrhi::BindingSetItem::Sampler(0, m_MaterialSampler),
+      nvrhi::BindingSetItem::ConstantBuffer(0, m_UniformBuffer),
+      nvrhi::BindingSetItem::ConstantBuffer(1, m_MediumBuffer)};
   auto bindingSet =
       m_Device->createBindingSet(bindings, m_RayTracingBindingLayout);
   if (!bindingSet) {
@@ -204,146 +259,90 @@ void RTPTExperiment::CreateOutput(uint32_t width, uint32_t height,
 }
 
 void RTPTExperiment::CreateSceneEntities() {
-  auto addSphere = [&](float x, float y, float z, float radius,
-                       const Iskra::Material &material) {
-    Entity entity = m_World.CreateEntity();
-    const MaterialHandle materialHandle = m_AssetRegistry.AddMaterial(material);
-
+  auto addSphere = [&](const std::string &name, const glm::vec3 &position,
+                       float radius, const Iskra::Material &material) {
+    Entity entity = m_World.CreateEntity(name);
     TransformComponent &transform = entity.AddComponent<TransformComponent>();
-    transform.translation = {x, y, z};
-
+    transform.translation = position;
     entity.AddComponent<AnalyticalSphereComponent>(AnalyticalSphereComponent{
-        .radius = radius, .material = materialHandle});
+        .radius = radius, .material = m_AssetRegistry.AddMaterial(material)});
   };
 
-  unsigned int randomState = 0xA341316Cu;
-  auto randomFloat = [&randomState]() -> float {
-    randomState ^= randomState << 13;
-    randomState ^= randomState >> 17;
-    randomState ^= randomState << 5;
-    return static_cast<float>(randomState & 0x00FFFFFFu) /
-           static_cast<float>(0x01000000u);
+  // Procedural materials have no textures. Material's current defaults are 0,
+  // so explicitly use the invalid index to avoid sampling an unrelated texture.
+  auto makeMaterial = [](const glm::vec3 &color, float metallic,
+                         float transmission, float roughness, float ior) {
+    Iskra::Material material{};
+    material.baseColorFactor = glm::vec4(color, 1.0f);
+    material.metallicFactor = metallic;
+    material.transmissionFactor = transmission;
+    material.roughnessFactor = roughness;
+    material.indexOfRefraction = ior;
+    material.attenuationColor = glm::vec3(1.0f);
+    material.attenuationDistance = std::numeric_limits<float>::infinity();
+    material.volumeThickness = 0.0f;
+    material.baseColorTextureIndex = -1;
+    material.metallicRoughnessTextureIndex = -1;
+    material.normalTextureIndex = -1;
+    material.occlusionTextureIndex = -1;
+    material.emissiveTextureIndex = -1;
+    material.volumeThicknessTextureIndex = -1;
+    return material;
   };
-  auto randomFloatRange = [&randomFloat](float minimum,
-                                         float maximum) -> float {
-    return minimum + (maximum - minimum) * randomFloat();
+
+  // From the camera, front to back: plastic, silver, gold, clear glass,
+  // tinted glass, a partially transmitting dielectric, and a metallic blend.
+  // Left to right, each row varies only roughness.
+  const float roughnessValues[] = {0.0f, 0.15f, 0.35f, 0.65f, 1.0f};
+  struct MaterialRow {
+    const char *name;
+    glm::vec3 color;
+    float metallic;
+    float transmission;
+    float ior;
   };
-
-  addSphere(0.0f, -1000.0f, 0.0f, 1000.0f,
-            Iskra::Material{.baseColorFactor = {0.5f, 0.5f, 0.5f, 1.0f},
-                            .emissiveFactor = {0.0f, 0.0f, 0.0f},
-                            .roughnessFactor = 0.0f,
-                            .indexOfRefraction = 1.0f});
-
-  for (int a = -11; a < 11; ++a) {
-    for (int b = -11; b < 11; ++b) {
-      const float chooseMaterial = randomFloat();
-      const float centerX = static_cast<float>(a) + 0.9f * randomFloat();
-      const float centerY = 0.2f;
-      const float centerZ = static_cast<float>(b) + 0.9f * randomFloat();
-
-      const float deltaX = centerX - 4.0f;
-      const float deltaY = centerY - 0.2f;
-      const float deltaZ = centerZ;
-      const float distanceSquared =
-          deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ;
-      if (distanceSquared <= 0.9f * 0.9f) {
-        continue;
-      }
-
-      Material sphereMaterial{};
-      if (chooseMaterial < 0.8f) {
-        sphereMaterial = Iskra::Material{
-            .baseColorFactor = {randomFloat() * randomFloat(),
-                                randomFloat() * randomFloat(),
-                                randomFloat() * randomFloat(), 1.0f},
-            .emissiveFactor = {0.0f, 0.0f, 0.0f},
-            .roughnessFactor = 0.0f,
-            .indexOfRefraction = 1.0f,
-        };
-      } else if (chooseMaterial < 0.95f) {
-        sphereMaterial = Iskra::Material{
-            .baseColorFactor = {randomFloatRange(0.5f, 1.0f),
-                                randomFloatRange(0.5f, 1.0f),
-                                randomFloatRange(0.5f, 1.0f), 1.0f},
-            .emissiveFactor = {0.0f, 0.0f, 0.0f},
-            .metallicFactor = 1.0f,
-            .roughnessFactor = randomFloatRange(0.0f, 0.5f),
-            .indexOfRefraction = 1.0f,
-        };
-      } else {
-        sphereMaterial = Iskra::Material{
-            .baseColorFactor = {1.0f, 1.0f, 1.0f, 1.0f},
-            .emissiveFactor = {0.0f, 0.0f, 0.0f},
-            .roughnessFactor = 0.0f,
-            .transmissionFactor = 1.0f,
-            .indexOfRefraction = 1.5f,
-        };
-      }
-
-      addSphere(centerX, centerY, centerZ, 0.2f, sphereMaterial);
+  const MaterialRow rows[] = {
+      {"Red plastic", {0.65f, 0.06f, 0.03f}, 0.0f, 0.0f, 1.5f},
+      {"Silver metal", {0.95f, 0.93f, 0.88f}, 1.0f, 0.0f, 1.5f},
+      {"Gold metal", {1.0f, 0.71f, 0.29f}, 1.0f, 0.0f, 1.5f},
+      {"Clear glass", {1.0f, 1.0f, 1.0f}, 0.0f, 1.0f, 1.5f},
+      {"Tinted glass", {0.35f, 0.85f, 0.65f}, 0.0f, 1.0f, 1.5f},
+      {"Partial transmission", {0.65f, 0.75f, 0.95f}, 0.0f, 0.5f, 1.5f},
+      {"Metallic blend", {0.65f, 0.3f, 0.08f}, 0.5f, 0.0f, 1.5f},
+  };
+  for (int row = 0; row < 7; ++row) {
+    for (int column = 0; column < 5; ++column) {
+      const MaterialRow &settings = rows[row];
+      const float roughness = roughnessValues[column];
+      addSphere(std::string(settings.name) + " roughness " +
+                    std::to_string(roughness),
+                {3.0f * (column - 2), 0.0f, 9.0f - 3.0f * row}, 1.0f,
+                makeMaterial(settings.color, settings.metallic,
+                             settings.transmission, roughness, settings.ior));
     }
   }
 
-  addSphere(0.0f, 1.0f, 0.0f, 1.0f,
-            Iskra::Material{.baseColorFactor = {1.0f, 1.0f, 1.0f, 1.0f},
-                            .emissiveFactor = {0.0f, 0.0f, 0.0f},
-                            .roughnessFactor = 0.0f,
-                            .transmissionFactor = 1.0f,
-                            .indexOfRefraction = 1.5f});
+  addSphere("Matte ground", {0.0f, -1001.0f, 0.0f}, 1000.0f,
+            makeMaterial({0.1f, 0.45f, 0.2f}, 0.0f, 0.0f, 1.0f, 1.5f));
+  auto lightMaterial = makeMaterial({0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 1.0f, 1.5f);
+  lightMaterial.emissiveFactor = {18.0f, 16.0f, 13.0f};
+  addSphere("Warm spherical area light", {-5.0f, 10.0f, 5.0f}, 2.0f,
+            lightMaterial);
 
-  addSphere(-4.0f, 1.0f, 0.0f, 1.0f,
-            Iskra::Material{.baseColorFactor = {0.4f, 0.2f, 0.1f, 1.0f},
-                            .emissiveFactor = {0.0f, 0.0f, 0.0f},
-                            .roughnessFactor = 0.0f,
-                            .indexOfRefraction = 1.0f});
-
-  addSphere(4.0f, 1.0f, 0.0f, 1.0f,
-            Iskra::Material{.baseColorFactor = {0.7f, 0.6f, 0.5f, 1.0f},
-                            .emissiveFactor = {0.0f, 0.0f, 0.0f},
-                            .metallicFactor = 1.0f,
-                            .roughnessFactor = 0.0f,
-                            .indexOfRefraction = 1.0f});
-
-  const ModelHandle cornellBox =
-      m_AssetRegistry.LoadModel("assets/models/cornell_box.glb");
-
-  const ModelHandle stanfordDragon =
-      m_AssetRegistry.LoadModel("assets/models/stanford_dragon.glb");
-
+  m_AmountBounces = 8;
+  m_CameraPosition = {0.0f, 17.0f, 25.0f};
+  m_CameraYaw = 0.0f;
+  m_CameraPitch = std::atan2(-17.0f, 26.0f);
+  m_CameraDirection = glm::normalize(glm::vec3(0.0f, -17.0f, -26.0f));
   m_AssetRegistry.UpdateResourcesIfDirty();
-
-  const glm::mat4 cornellTransform =
-      glm::translate(glm::mat4(1.0f), glm::vec3(-16.0f, 0.0f, -16.0f));
-
-  const glm::mat4 dragonTransform =
-      glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 5.0f)) *
-      glm::scale(glm::mat4(1.0f), glm::vec3(100.0f));
-
-  Entity cornellBoxEntity = m_World.CreateEntity("Cornell Box");
-  TransformComponent &cornellBoxTransform =
-      cornellBoxEntity.AddComponent<TransformComponent>();
-  cornellBoxTransform.localTransform = cornellTransform;
-  cornellBoxTransform.worldTransform = cornellTransform;
-  cornellBoxTransform.dirty = false;
-  cornellBoxEntity.AddComponent<ModelComponent>(
-      ModelComponent{.model = cornellBox});
-
-  Entity dragonEntity = m_World.CreateEntity("Stanford Dragon");
-  TransformComponent &dragonModelTransform =
-      dragonEntity.AddComponent<TransformComponent>();
-  dragonModelTransform.localTransform = dragonTransform;
-  dragonModelTransform.worldTransform = dragonTransform;
-  dragonModelTransform.dirty = false;
-  dragonEntity.AddComponent<ModelComponent>(
-      ModelComponent{.model = stanfordDragon});
 }
 
 void RTPTExperiment::ExtractScene() {
   spheres.clear();
   vertices.clear();
   indices.clear();
-  materials.clear();
+  m_Materials.clear();
+  m_MaterialSources.clear();
   triangleInstances.clear();
   bounds.clear();
   m_RenderInstances.clear();
@@ -358,8 +357,10 @@ void RTPTExperiment::ExtractScene() {
         const Iskra::Material &material =
             m_AssetRegistry.GetMaterial(sphere.material);
 
-        const uint32_t materialIndex = static_cast<uint32_t>(materials.size());
-        materials.push_back(ConvertToPathTracingMaterial(material));
+        const uint32_t materialIndex =
+            static_cast<uint32_t>(m_Materials.size());
+        m_MaterialSources.push_back(sphere.material);
+        m_Materials.push_back(ConvertToPathTracingMaterial(material));
 
         spheres.push_back({.center = {center.x, center.y, center.z},
                            .radius = radius,
@@ -369,6 +370,9 @@ void RTPTExperiment::ExtractScene() {
                           center.z - radius, center.x + radius,
                           center.y + radius, center.z + radius});
       });
+
+  // AABB for medium volume
+  bounds.push_back({0.5f, 0.5f, 0.5f, 1.5f, 1.5f, 1.5f});
 
   world.Query<TransformComponent, MeshComponent>().Each(
       [&](Entity entity, const TransformComponent &transform,
@@ -394,36 +398,43 @@ void RTPTExperiment::ExtractScene() {
     const MeshData &meshData = m_AssetRegistry.GetMesh(instance.mesh);
     const uint32_t vertexOffset = static_cast<uint32_t>(vertices.size());
     const uint32_t indexOffset = static_cast<uint32_t>(indices.size());
-    const uint32_t materialIndex = static_cast<uint32_t>(materials.size());
+    const uint32_t materialIndex = static_cast<uint32_t>(m_Materials.size());
 
     vertices.reserve(vertices.size() + meshData.vertices.size());
     for (const Vertex &vertex : meshData.vertices) {
-      vertices.push_back(
-          {.position = vertex.position, .normal = vertex.normal});
+      vertices.push_back({.position = vertex.position,
+                          .normal = vertex.normal,
+                          .uv = vertex.uv});
     }
     indices.insert(indices.end(), meshData.indices.begin(),
                    meshData.indices.end());
 
     const Iskra::Material &sourceMaterial =
         m_AssetRegistry.GetMaterial(instance.material);
-    materials.push_back(ConvertToPathTracingMaterial(sourceMaterial));
+    m_MaterialSources.push_back(instance.material);
+    m_Materials.push_back(ConvertToPathTracingMaterial(sourceMaterial));
 
     triangleInstances.push_back({.vertexOffset = vertexOffset,
                                  .indexOffset = indexOffset,
                                  .materialIndex = materialIndex});
   }
+
+  ExtractLightSources();
 }
 
 void RTPTExperiment::UploadScene() {
-  if (spheres.size() > MaxSpheres || bounds.size() != spheres.size() ||
+  if (spheres.size() > MaxSpheres || bounds.size() != spheres.size() + 1 ||
       triangleInstances.size() != m_RenderInstances.size() ||
-      vertices.empty() || indices.empty() || materials.empty()) {
+      (!triangleInstances.empty() && (vertices.empty() || indices.empty())) ||
+      m_Materials.empty()) {
     throw std::runtime_error("Extracted RTPT scene exceeds buffer capacity");
   }
 
   m_AabbsBuffer = m_Device->createBuffer(
       nvrhi::BufferDesc()
-          .setByteSize(sizeof(nvrhi::rt::GeometryAABB) * bounds.size())
+          .setByteSize(sizeof(nvrhi::rt::GeometryAABB) *
+                       bounds.size())
+          .setStructStride(sizeof(nvrhi::rt::GeometryAABB))
           .setIsAccelStructBuildInput(true)
           .setInitialState(nvrhi::ResourceStates::AccelStructBuildInput)
           .setKeepInitialState(true)
@@ -433,7 +444,7 @@ void RTPTExperiment::UploadScene() {
                                     const char *debugName) {
     nvrhi::BufferHandle buffer = m_Device->createBuffer(
         nvrhi::BufferDesc()
-            .setByteSize(byteSize)
+            .setByteSize(std::max(byteSize, stride))
             .setStructStride(stride)
             .setInitialState(nvrhi::ResourceStates::ShaderResource)
             .setKeepInitialState(true)
@@ -453,12 +464,15 @@ void RTPTExperiment::UploadScene() {
                                             sizeof(RTVertex), "RTPT Vertices");
   m_IndicesBuffer = createStructuredBuffer(sizeof(uint32_t) * indices.size(),
                                            sizeof(uint32_t), "RTPT Indices");
-  m_MaterialsBuffer =
-      createStructuredBuffer(sizeof(PathTracingMaterialGpu) * materials.size(),
-                             sizeof(PathTracingMaterialGpu), "RTPT Materials");
+  m_MaterialsBuffer = createStructuredBuffer(
+      sizeof(PathTracingMaterialGpu) * m_Materials.size(),
+      sizeof(PathTracingMaterialGpu), "RTPT Materials");
   m_TriangleInstancesBuffer = createStructuredBuffer(
       sizeof(TriangleInstanceData) * triangleInstances.size(),
       sizeof(TriangleInstanceData), "RTPT Triangle Instances");
+  m_LightSourcesBuffer =
+      createStructuredBuffer(sizeof(LightSourceEntry) * m_LightSources.size(),
+                             sizeof(LightSourceEntry), "RTPT Light Sources");
 
   auto upload = m_Device->createCommandList();
   if (!upload) {
@@ -466,17 +480,24 @@ void RTPTExperiment::UploadScene() {
   }
   upload->open();
   upload->writeBuffer(m_AabbsBuffer, bounds.data(),
-                      sizeof(nvrhi::rt::GeometryAABB) * bounds.size());
+                      sizeof(nvrhi::rt::GeometryAABB) *
+                          bounds.size());
   upload->writeBuffer(m_SpheresBuffer, spheres.data(),
                       sizeof(Sphere) * spheres.size());
-  upload->writeBuffer(m_VerticesBuffer, vertices.data(),
-                      sizeof(RTVertex) * vertices.size());
-  upload->writeBuffer(m_IndicesBuffer, indices.data(),
-                      sizeof(uint32_t) * indices.size());
-  upload->writeBuffer(m_MaterialsBuffer, materials.data(),
-                      sizeof(PathTracingMaterialGpu) * materials.size());
-  upload->writeBuffer(m_TriangleInstancesBuffer, triangleInstances.data(),
-                      sizeof(TriangleInstanceData) * triangleInstances.size());
+  if (!vertices.empty())
+    upload->writeBuffer(m_VerticesBuffer, vertices.data(),
+                        sizeof(RTVertex) * vertices.size());
+  if (!indices.empty())
+    upload->writeBuffer(m_IndicesBuffer, indices.data(),
+                        sizeof(uint32_t) * indices.size());
+  upload->writeBuffer(m_MaterialsBuffer, m_Materials.data(),
+                      sizeof(PathTracingMaterialGpu) * m_Materials.size());
+  if (!triangleInstances.empty())
+    upload->writeBuffer(
+        m_TriangleInstancesBuffer, triangleInstances.data(),
+        sizeof(TriangleInstanceData) * triangleInstances.size());
+  upload->writeBuffer(m_LightSourcesBuffer, m_LightSources.data(),
+                      sizeof(LightSourceEntry) * m_LightSources.size());
   upload->close();
   m_Device->executeCommandList(upload);
 }
@@ -484,7 +505,8 @@ void RTPTExperiment::UploadScene() {
 void RTPTExperiment::BuildAccelerationStructures() {
   nvrhi::rt::GeometryAABBs aabbs;
   aabbs.setBuffer(m_AabbsBuffer);
-  aabbs.setCount(static_cast<uint32_t>(spheres.size()));
+  aabbs.setCount(
+      static_cast<uint32_t>(spheres.size()));
   aabbs.setStride(sizeof(nvrhi::rt::GeometryAABB));
 
   nvrhi::rt::GeometryDesc geometry;
@@ -498,6 +520,23 @@ void RTPTExperiment::BuildAccelerationStructures() {
   m_SphereBLAS = m_Device->createAccelStruct(blasDesc);
   if (!m_SphereBLAS) {
     throw std::runtime_error("Failed to create sphere BLAS");
+  }
+
+  nvrhi::rt::GeometryAABBs cuboidAabb;
+  cuboidAabb.setBuffer(m_AabbsBuffer)
+      .setOffset(spheres.size() * sizeof(nvrhi::rt::GeometryAABB))
+      .setCount(1)
+      .setStride(sizeof(nvrhi::rt::GeometryAABB));
+  nvrhi::rt::GeometryDesc cuboidGeometry;
+  cuboidGeometry.setAABBs(cuboidAabb);
+  cuboidGeometry.setFlags(nvrhi::rt::GeometryFlags::Opaque);
+  nvrhi::rt::AccelStructDesc cuboidDesc;
+  cuboidDesc.bottomLevelGeometries = {cuboidGeometry};
+  cuboidDesc.buildFlags = nvrhi::rt::AccelStructBuildFlags::PreferFastTrace;
+  cuboidDesc.debugName = "Medium Cuboid BLAS";
+  m_CuboidBLAS = m_Device->createAccelStruct(cuboidDesc);
+  if (!m_CuboidBLAS) {
+    throw std::runtime_error("Failed to create cuboid BLAS");
   }
 
   m_TriangleBLASes.clear();
@@ -537,7 +576,7 @@ void RTPTExperiment::BuildAccelerationStructures() {
   }
 
   std::vector<nvrhi::rt::InstanceDesc> instances;
-  instances.reserve(m_RenderInstances.size() + 1);
+  instances.reserve(m_RenderInstances.size() + 2);
   for (uint32_t instanceIndex = 0; instanceIndex < m_RenderInstances.size();
        ++instanceIndex) {
     const RenderInstance &source = m_RenderInstances[instanceIndex];
@@ -561,6 +600,18 @@ void RTPTExperiment::BuildAccelerationStructures() {
       .setInstanceContributionToHitGroupIndex(1);
   instances.push_back(sphereInstance);
 
+  nvrhi::rt::InstanceDesc cuboidInstance{};
+  for (int axis = 0; axis < 3; ++axis) {
+    cuboidInstance.transform[axis * 4 + axis] = m_VolumeSize[axis];
+    cuboidInstance.transform[axis * 4 + 3] =
+        m_VolumeOrigin[axis] - 0.5f * m_VolumeSize[axis];
+  }
+  cuboidInstance.setBLAS(m_CuboidBLAS)
+      .setInstanceMask(0x02)
+      .setInstanceContributionToHitGroupIndex(2);
+  instances.push_back(cuboidInstance);
+  m_Instances = instances;
+
   nvrhi::rt::AccelStructDesc tlasDesc{};
   tlasDesc.isTopLevel = true;
   tlasDesc.topLevelMaxInstances = instances.size();
@@ -579,6 +630,8 @@ void RTPTExperiment::BuildAccelerationStructures() {
   build->open();
   build->buildBottomLevelAccelStruct(m_SphereBLAS, &geometry, 1,
                                      blasDesc.buildFlags);
+  build->buildBottomLevelAccelStruct(m_CuboidBLAS, &cuboidGeometry, 1,
+                                     cuboidDesc.buildFlags);
   for (uint32_t meshIndex = 0; meshIndex < m_TriangleBLASes.size();
        ++meshIndex) {
     build->buildBottomLevelAccelStruct(
@@ -592,6 +645,91 @@ void RTPTExperiment::BuildAccelerationStructures() {
   if (!m_Device->waitForIdle()) {
     throw std::runtime_error("Failed to build RTPT acceleration structures");
   }
+}
+
+void RTPTExperiment::ExtractLightSources() {
+  m_LightSources.clear();
+  // For each sphere, check if emission is non-zero and add it to the light
+  // sources list
+  for (Sphere &sphere : spheres) {
+    sphere.lightIndex = UINT32_MAX;
+    PathTracingMaterialGpu material = m_Materials[sphere.materialIndex];
+    if (glm::length(material.emission) > 0.0f) {
+      LightSourceEntry lightSource{};
+      lightSource.emission = material.emission;
+      lightSource.type = LightSourceType::Sphere;
+      glm::vec3 position =
+          glm::vec3(sphere.center[0], sphere.center[1], sphere.center[2]);
+      float radius = sphere.radius;
+      lightSource.data0 = glm::vec4(position, radius);
+      sphere.lightIndex = static_cast<uint32_t>(m_LightSources.size());
+      m_LightSources.push_back(lightSource);
+    }
+  }
+
+  // For each triangle instance, check if emission is non-zero and add it to the
+  // light sources list
+  for (size_t instanceIndex = 0; instanceIndex < triangleInstances.size();
+       ++instanceIndex) {
+    const RenderInstance &instance = m_RenderInstances[instanceIndex];
+
+    TriangleInstanceData &triangleInstance = triangleInstances[instanceIndex];
+    triangleInstance.lightIndexBase = UINT32_MAX;
+    const PathTracingMaterialGpu material =
+        m_Materials[triangleInstance.materialIndex];
+    if (glm::length(material.emission) > 0.0f) {
+      const MeshData &meshData = m_AssetRegistry.GetMesh(instance.mesh);
+
+      // Triangle lights are appended in PrimitiveIndex() order.
+      triangleInstance.lightIndexBase =
+          static_cast<uint32_t>(m_LightSources.size());
+      for (uint32_t i = 0; i < meshData.indices.size(); i += 3) {
+        LightSourceEntry lightSource{};
+        lightSource.emission = material.emission;
+        lightSource.type = LightSourceType::Triangle;
+        glm::vec3 v0 =
+            instance.worldTransform *
+            glm::vec4(meshData.vertices[meshData.indices[i + 0]].position,
+                      1.0f);
+        glm::vec3 v1 =
+            instance.worldTransform *
+            glm::vec4(meshData.vertices[meshData.indices[i + 1]].position,
+                      1.0f);
+        glm::vec3 v2 =
+            instance.worldTransform *
+            glm::vec4(meshData.vertices[meshData.indices[i + 2]].position,
+                      1.0f);
+
+        lightSource.data0 = glm::vec4(v0, 0.0f);
+        lightSource.data1 = glm::vec4(v1, 0.0f);
+        lightSource.data2 = glm::vec4(v2, 0.0f);
+        m_LightSources.push_back(lightSource);
+      }
+    }
+  }
+
+  m_World.Query<TransformComponent, LightComponent>().Each(
+      [&](Entity entity, const TransformComponent &transform,
+          const LightComponent &light) {
+        if (light.type == LightType::Point) {
+          LightSourceEntry lightSource{};
+          lightSource.emission = light.color * light.intensity;
+          lightSource.type = LightSourceType::PointLight;
+          lightSource.data0 = glm::vec4(transform.translation, light.range);
+          m_LightSources.push_back(lightSource);
+        } else if (light.type == LightType::Spot) {
+          LightSourceEntry lightSource{};
+          lightSource.type = LightSourceType::SpotLight;
+          lightSource.emission = light.color * light.intensity;
+          lightSource.data0 = glm::vec4(transform.translation, light.range);
+          lightSource.data1 =
+              glm::vec4(transform.rotation * glm::vec3(0.0f, 0.0f, -1.0f), 0.0);
+          lightSource.data2 = glm::vec4(cos(light.innerConeAngle),
+                                        cos(light.outerConeAngle), 0.0f, 0.0f);
+
+          m_LightSources.push_back(lightSource);
+        }
+      });
 }
 
 void RTPTExperiment::OnUpdate(float deltaTime) {}
@@ -655,12 +793,33 @@ void RTPTExperiment::OnInput(float deltaTime, Input &input) {
 }
 
 void RTPTExperiment::OnRender(FrameContext &frame) {
-  if (m_AssetRegistry.materialsDirty_) {
-    m_AssetRegistry.materialsDirty_ = false;
+  if (m_VolumeDirty) {
+    // Keep the unit cuboid BLAS and transform it into the world-space volume.
+    if (!m_Device->waitForIdle())
+      throw std::runtime_error("Failed to wait for RTPT volume update");
+    auto &cuboid = m_Instances.back();
+    for (int axis = 0; axis < 3; ++axis) {
+      cuboid.transform[axis * 4 + axis] = m_VolumeSize[axis];
+      cuboid.transform[axis * 4 + 3] =
+          m_VolumeOrigin[axis] - 0.5f * m_VolumeSize[axis];
+    }
+    frame.commandList->buildTopLevelAccelStruct(
+        m_TLAS, m_Instances.data(), m_Instances.size(),
+        nvrhi::rt::AccelStructBuildFlags::PreferFastTrace);
+    m_VolumeDirty = false;
     m_Frame = 0;
+  }
+  if (m_AssetRegistry.materialsDirty_) {
+    for (size_t i = 0; i < m_Materials.size(); ++i) {
+      m_Materials[i] = ConvertToPathTracingMaterial(
+          m_AssetRegistry.GetMaterial(m_MaterialSources[i]));
+    }
+
     frame.commandList->writeBuffer(
-        m_MaterialsBuffer, materials.data(),
-        sizeof(PathTracingMaterialGpu) * materials.size());
+        m_MaterialsBuffer, m_Materials.data(),
+        sizeof(PathTracingMaterialGpu) * m_Materials.size());
+
+    m_Frame = 0;
   }
   m_AssetRegistry.UpdateResourcesIfDirty();
 
@@ -670,12 +829,26 @@ void RTPTExperiment::OnRender(FrameContext &frame) {
   uniformData.cameraPosition[0] = m_CameraPosition.x;
   uniformData.cameraPosition[1] = m_CameraPosition.y;
   uniformData.cameraPosition[2] = m_CameraPosition.z;
+  uniformData.lightSourceCount = static_cast<int>(m_LightSources.size());
+  uniformData.showUvs = m_ShowUvs;
   uniformData.tanHalfFovY = std::tan(glm::radians(45.0f));
   uniformData.cameraDirection[0] = m_CameraDirection.x;
   uniformData.cameraDirection[1] = m_CameraDirection.y;
   uniformData.cameraDirection[2] = m_CameraDirection.z;
+  uniformData.useCosineWeightedSampling = m_UseCosineWeightedSampling ? 1 : 0;
+  uniformData.enableNEE = m_EnableNEE ? 1 : 0;
+  uniformData.amountBounces = m_AmountBounces;
   frame.commandList->writeBuffer(m_UniformBuffer, &uniformData,
                                  sizeof(uniformData));
+
+  HomogeneousMedium mediumData{};
+  mediumData.sigmaS = m_ScatteringCoefficient;
+  mediumData.sigmaA = m_AbsorptionCoefficient;
+  mediumData.g = m_PhaseFunctionG;
+  mediumData.volumeMin = m_VolumeOrigin;
+  mediumData.volumeMax = m_VolumeOrigin + m_VolumeSize;
+  frame.commandList->writeBuffer(m_MediumBuffer, &mediumData,
+                                 sizeof(mediumData));
 
   const auto &backbuffer = frame.backbuffer->getDesc();
   if (!m_Output || m_Output->getDesc().width != backbuffer.width ||
@@ -686,6 +859,7 @@ void RTPTExperiment::OnRender(FrameContext &frame) {
 
   nvrhi::rt::State state{};
   state.setShaderTable(m_ShaderTable).addBindingSet(m_RayTracingBindingSet);
+  state.addBindingSet(m_AssetRegistry.GetBindlessTextureDescriptorTable());
   frame.commandList->setRayTracingState(state);
   frame.commandList->dispatchRays(
       nvrhi::rt::DispatchRaysArguments().setDimensions(backbuffer.width,
@@ -701,6 +875,54 @@ void RTPTExperiment::OnUiRender(FrameContext &frame) {
   ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
   ImGui::SliderInt("Seed", &m_Seed, 0, 10);
 
+  if (ImGui::Checkbox("Show UVs", &m_ShowUvs)) {
+    m_Frame = 0;
+  }
+
+  if (ImGui::Checkbox("Use Cosine Weighted Sampling",
+                      &m_UseCosineWeightedSampling)) {
+    m_Frame = 0;
+  }
+
+  if (ImGui::Checkbox("Enable NEE", &m_EnableNEE)) {
+    m_Frame = 0;
+  }
+
+  if (ImGui::SliderInt("Amount Bounces", &m_AmountBounces, 1, 10)) {
+    m_Frame = 0;
+  }
+
+  ImGui::Text("Medium Properties");
+
+  bool volumeChanged =
+      ImGui::SliderFloat3("Volume origin", &m_VolumeOrigin.x, -10.0f, 10.0f,
+                          "%.2f", ImGuiSliderFlags_AlwaysClamp);
+  volumeChanged |=
+      ImGui::SliderFloat3("Volume size", &m_VolumeSize.x, 0.01f, 20.0f, "%.2f",
+                          ImGuiSliderFlags_AlwaysClamp);
+  if (volumeChanged) {
+    m_VolumeDirty = true;
+    m_Frame = 0;
+  }
+  ImGui::TextDisabled(
+      "Origin is the minimum corner; size sets the XYZ bounds.");
+
+  if (ImGui::SliderFloat3("Scattering Coefficient", &m_ScatteringCoefficient.x,
+                          0.0f, 10.0f)) {
+    m_Frame = 0;
+  }
+
+  if (ImGui::SliderFloat("Absorption Coefficient", &m_AbsorptionCoefficient.x,
+                         0.0f, 10.0f)) {
+    m_AbsorptionCoefficient.y = m_AbsorptionCoefficient.x;
+    m_AbsorptionCoefficient.z = m_AbsorptionCoefficient.x;
+    m_Frame = 0;
+  }
+
+  if (ImGui::SliderFloat("Phase Function G", &m_PhaseFunctionG, -1.0f, 1.0f)) {
+    m_Frame = 0;
+  }
+
   if (ImGui::Button("Reset Accumulation")) {
     m_Frame = 0;
   }
@@ -713,6 +935,8 @@ void RTPTExperiment::OnUiRender(FrameContext &frame) {
     const MaterialHandle handle(index);
     Material edited = materials[index];
     bool changed = false;
+
+    ImGui::PushID(index);
 
     changed |= ImGui::ColorEdit4("Base color", &edited.baseColorFactor.x);
 
@@ -735,6 +959,8 @@ void RTPTExperiment::OnUiRender(FrameContext &frame) {
       m_AssetRegistry.materialsDirty_ = true;
       m_Frame = 0;
     }
+
+    ImGui::PopID();
   }
   ImGui::End();
 }
@@ -746,6 +972,7 @@ void RTPTExperiment::OnDestroy() {
   m_ShaderTable = nullptr;
   m_Pipeline = nullptr;
   m_RayTracingBindingLayout = nullptr;
+  m_MaterialSampler = nullptr;
   m_TLAS = nullptr;
   m_TriangleBLASes.clear();
   m_TriangleInstancesBuffer = nullptr;
@@ -753,6 +980,7 @@ void RTPTExperiment::OnDestroy() {
   m_IndicesBuffer = nullptr;
   m_VerticesBuffer = nullptr;
   m_SphereBLAS = nullptr;
+  m_CuboidBLAS = nullptr;
   m_SpheresBuffer = nullptr;
   m_AabbsBuffer = nullptr;
 }
